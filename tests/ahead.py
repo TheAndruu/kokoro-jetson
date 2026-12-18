@@ -1,6 +1,6 @@
 """Background generation: order, limit, errors and early exit"""
 import sys, threading, time
-sys.path.insert(0, "src"); from server import Ahead, Turns
+sys.path.insert(0, "src"); from server import Ahead, App, Turns
 def ok(n, c): print("ok  " if c else "FAIL", n); assert c
 made = []
 def gen(n, err=None):
@@ -38,4 +38,13 @@ def job(d):
     with gpu.turn(d): order.append(d)
 with gpu.turn(0): T = [threading.Thread(target=job, args=(d,)) for d in (3, 1, 2)]; [t.start() for t in T]; time.sleep(.1)
 [t.join() for t in T]; ok("soonest to run out goes first", order == [1, 2, 3])
+def gone(): raise ConnectionResetError
+def never(): stop2.wait(9); yield 1
+stop2, t = threading.Event(), time.time()
+try:
+    with Ahead(never(), stop2, check=gone) as a: next(iter(a))
+    ok("hang-up noticed while waiting", False)
+except ConnectionResetError: ok("hang-up noticed while waiting", time.time() - t < 2)
+app = App.__new__(App); app.names = ["af_bella", "bf_emma"]; app.k = type("K", (), dict(voice=lambda s, n: dict(af_bella=1.0, bf_emma=3.0)[n]))()
+ok("voice mixes", [app.style(v) for v in ("af_bella(0)+bf_emma(1)", "af_bella+bf_emma", "bf_emma(3)+af_bella(1)", "af_bella(" + "9" * 200 + ")")] == [(3, True), (2, False), (2.5, True), (1, False)])
 ok("no threads left", threading.active_count() == 1)

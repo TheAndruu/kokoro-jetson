@@ -1,11 +1,11 @@
 """OpenAI-compatible speech server for Kokoro on Jetson Orin."""
-import heapq, io, itertools, json, logging, os, queue, re, shutil, signal, struct, sys, tempfile, threading, time
+import heapq, io, itertools, json, logging, os, queue, re, select, shutil, signal, socket, struct, sys, tempfile, threading, time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np, soundfile as sf
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from kokoro import Kokoro
-from text import Text, LIMIT
+from text import Text, TextError, LIMIT
 log = logging.getLogger("kokoro"); RATE = 24000
 MAX_CHARS, MAX_REQUESTS = int(os.getenv("MAX_CHARS", 100000)), int(os.getenv("MAX_REQUESTS", 16))
 TYPES = dict(mp3="audio/mpeg", opus="audio/ogg", flac="audio/flac", wav="audio/wav", pcm="audio/pcm")
@@ -36,8 +36,8 @@ class Turns:
 
 class Ahead:
     """Runs a generator in a background thread, at most one finished item ahead of the reader.
-    Lets the GPU make the next piece while this one is encoded and sent."""
-    def __init__(self, items, stop, wake=lambda: None): self.items, self.stop, self.wake, self.q, self.t = items, stop, wake, queue.Queue(1), threading.Thread(target=self.work, daemon=True)
+    Lets the GPU make the next piece while this one is encoded and sent. check is called while waiting and may raise to give up."""
+    def __init__(self, items, stop, wake=lambda: None, check=lambda: None): self.items, self.stop, self.wake, self.check, self.q, self.t = items, stop, wake, check, queue.Queue(1), threading.Thread(target=self.work, daemon=True)
     def work(self):
         last = None  # None marks the end, an exception is re-raised by the reader
         try:
@@ -47,7 +47,11 @@ class Ahead:
         except BaseException as e: last = e
         if not self.stop.is_set(): self.q.put(last)
     def __iter__(self):
-        while (x := self.q.get()) is not None:
+        while True:
+            self.check()
+            try: x = self.q.get(timeout=.5)
+            except queue.Empty: continue
+            if x is None: return
             if isinstance(x, BaseException): raise x
             yield x
     def __enter__(self): self.t.start(); return self
@@ -122,13 +126,14 @@ class App:
     def style(self, spec):
         """One voice, or a weighted mix such as af_bella(2)+af_sky(1)"""
         if not isinstance(spec, str) or len(spec) > 300: raise Bad("voice must be a string", param="voice")
-        mix, total, first = 0, 0.0, None
+        parts = []
         for p in spec.split("+"):
             m = re.fullmatch(r"\s*(\w+)\s*(?:\((\d*\.?\d+)\))?\s*", p); n = m and ALIAS.get(m[1], m[1])
             if n not in self.names: raise Bad(f"Unknown voice {p.strip()[:40]!r}. See /v1/audio/voices", param="voice")
-            w = float(m[2] or 1); mix, total, first = mix + w * self.k.voice(n), total + w, first or n
+            if (w := float(m[2] or 1)) > 0: parts.append((w, n))
+        total = sum(w for w, _ in parts)
         if total <= 0: raise Bad("Voice weights must add up to more than 0", param="voice")
-        return mix / total, first[0] == "b"
+        return sum(w / total * self.k.voice(n) for w, n in parts), parts[0][1][0] == "b"  # the first voice used sets the accent
     def speak(self, text, voice, speed, quick, stop=None):
         runs_out = time.monotonic()
         style, british = voice if isinstance(voice, tuple) else self.style(voice)
@@ -159,31 +164,41 @@ class Handler(BaseHTTPRequestHandler):
         elif p.startswith("/v1/models/") and p[11:] in MODELS: self.reply(200, model(p[11:]))
         elif p == "/v1/audio/voices": self.reply(200, dict(voices=self.app.names))
         else: self.fail("Not found", 404)
+    def connected(self):
+        """Raises if the client has hung up"""
+        p = select.poll(); p.register(self.connection, select.POLLIN)
+        if p.poll(0) and not self.connection.recv(1, socket.MSG_PEEK): raise ConnectionResetError
     def do_POST(self):
         t0, slot = time.time(), False
         try:
-            n = self.headers.get("Content-Length", "")
-            if not n.isdigit() or int(n) > 4 * MAX_CHARS + 65536: self.close_connection = True; raise Bad("Missing or too large Content-Length", 413 if n.isdigit() else 411)
-            raw = self.rfile.read(int(n))
+            n = self.headers.get("Content-Length", "").strip(); self.close_connection, keep = True, self.close_connection
+            if not n: raise Bad("Content-Length is required", 411)
+            if not re.fullmatch("[0-9]+", n): raise Bad("Content-Length is not valid")
+            if len(n) > 15 or int(n) > 12 * MAX_CHARS + 65536: raise Bad("Request is too large", 413)  # JSON can spell one character with 12 bytes
+            self.close_connection = keep; raw = self.rfile.read(int(n))
             if self.path.split("?")[0].rstrip("/") != "/v1/audio/speech": raise Bad("Not found", 404)
             try: q = json.loads(raw)
             except ValueError: raise Bad("Body is not valid JSON")
             if not isinstance(q, dict): raise Bad("Body must be a JSON object")
-            text, fmt, speed = q.get("input"), q.get("response_format") or "mp3", q.get("speed", 1.0)
-            if q.get("model", "kokoro") not in MODELS: raise Bad("Unknown model. See /v1/models", 404, "model")
+            opt = lambda k, d=None: d if q.get(k) in (None, "") else q[k]  # null and "" mean not given
+            text, fmt, speed = q.get("input"), opt("response_format", "mp3"), opt("speed", 1.0)
+            if opt("model", "kokoro") not in MODELS: raise Bad("Unknown model. See /v1/models", 404, "model")
             if not isinstance(text, str) or not text.strip(): raise Bad("input must be non-empty text", param="input")
             if len(text) > MAX_CHARS: raise Bad(f"input is longer than {MAX_CHARS} characters", param="input")
+            if re.search("[\ud800-\udfff]", text): raise Bad("input contains broken characters", param="input")
             if not isinstance(fmt, str) or fmt not in TYPES: raise Bad(f"response_format must be one of {', '.join(TYPES)}", param="response_format")
             if isinstance(speed, bool) or not isinstance(speed, (int, float)) or not .25 <= speed <= 4: raise Bad("speed must be between 0.25 and 4", param="speed")
-            if q.get("stream_format", "audio") != "audio": raise Bad("Only stream_format 'audio' is supported", param="stream_format")
-            voice = q.get("voice") or "af_heart"; voice = self.app.style(voice.get("id") if isinstance(voice, dict) else voice)
-            stream = q.get("stream"); stream = fmt != "flac" and (fmt != "wav" if stream is None else bool(stream))  # FLAC needs its length up front
+            if opt("stream_format", "audio") != "audio": raise Bad("Only stream_format 'audio' is supported", param="stream_format")
+            voice = opt("voice", "af_heart"); voice = self.app.style(voice.get("id") if isinstance(voice, dict) else voice)
+            stream = opt("stream")
+            if not isinstance(stream, (bool, type(None))): raise Bad("stream must be true or false", param="stream")
+            stream = fmt != "flac" and (fmt != "wav" if stream is None else stream)  # FLAC needs its length up front
             slot = self.app.slots.acquire(blocking=False)
             if not slot: raise Bad("Server is busy, try again shortly", 503)
             secs, stop = [0.0], threading.Event()
             def audio():
                 for a in self.app.speak(text, voice, float(speed), stream, stop): secs[0] += len(a) / RATE; yield a
-            with Ahead(audio(), stop, self.app.gpu.wake) as ahead:
+            with Ahead(audio(), stop, self.app.gpu.wake, self.connected) as ahead:
                 pieces = iter(ahead); a = next(pieces, None)  # wait for real audio, so early errors still get a proper status
                 if a is None: raise Bad("input has nothing to say", param="input")
                 pieces = itertools.chain([a], pieces)
@@ -195,6 +210,10 @@ class Handler(BaseHTTPRequestHandler):
                         shutil.copyfileobj(f, self.wfile, 1 << 20)
             log.info("%d chars, %s, %.1fs audio, first byte %.2fs, done %.2fs", len(text), fmt, secs[0], first, time.time() - t0)
         except Bad as e: self.fail(str(e), e.code, e.param)
+        except TextError as e:
+            log.warning("text could not be read: %s", e)
+            if getattr(self, "started", False): self.close_connection = True  # too late for an error, so end the response unfinished
+            else: self.fail("input contains text that cannot be read aloud", 400, "input")
         except (BrokenPipeError, ConnectionResetError, TimeoutError): self.close_connection = True; log.info("client went away")
         except Exception:
             log.exception("speech failed"); self.close_connection = True

@@ -28,6 +28,7 @@ jobs:
       - name: Check without a GPU
         run: |
           docker run --rm -v "$PWD/tests:/app/tests:ro" -w /app "$IMAGE:$TAG" /venv/bin/python tests/ahead.py
+          docker run --rm -v "$PWD/tests:/app/tests:ro" -w /app "$IMAGE:$TAG" /venv/bin/python tests/chunks.py
           docker run --rm "$IMAGE:$TAG" /venv/bin/python -c "import ctypes; ctypes.CDLL('/app/build/libkokoro.so')"
           docker run --rm "$IMAGE:$TAG" ls /licenses
       - name: Push
