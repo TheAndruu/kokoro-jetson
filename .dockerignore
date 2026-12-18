@@ -1,0 +1,9 @@
+.venv
+build
+check
+tests
+tools
+**/__pycache__
+Kokoro-82M
+.git
+.github

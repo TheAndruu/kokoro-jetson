@@ -1,0 +1,40 @@
+name: Build image
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+  packages: write
+concurrency: build-image
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get weights
+        run: tools/get_weights.sh
+      - name: Build
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          echo "IMAGE=$image" >> "$GITHUB_ENV"
+          echo "TAG=sha-${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+          docker build -t "$image:sha-${GITHUB_SHA::12}" -t "$image:candidate" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" .
+      - name: Check without a GPU
+        run: |
+          docker run --rm -v "$PWD/tests:/app/tests:ro" -w /app "$IMAGE:$TAG" /venv/bin/python tests/ahead.py
+          docker run --rm "$IMAGE:$TAG" /venv/bin/python -c "import ctypes; ctypes.CDLL('/app/build/libkokoro.so')"
+          docker run --rm "$IMAGE:$TAG" ls /licenses
+      - name: Push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$TAG"
+          docker push "$IMAGE:candidate"
+          echo "Test on a Jetson, then promote: \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"

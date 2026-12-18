@@ -1,0 +1,5 @@
+.venv/
+build/
+weights/
+__pycache__/
+Kokoro-82M/
