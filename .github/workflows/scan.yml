@@ -1,0 +1,26 @@
+name: Scan image
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 6 * * 1"
+permissions:
+  contents: read
+  security-events: write
+concurrency: scan-image
+jobs:
+  scan:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - name: Scan the published stable image
+        run: |
+          mkdir -p out
+          # Only high and critical problems that already have a fix. Findings go to the Security tab and don't fail the run.
+          docker run --rm -v "$PWD/out:/out" \
+            ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36 \
+            image --platform linux/arm64 --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
+            --format sarif --output /out/trivy.sarif "ghcr.io/${GITHUB_REPOSITORY,,}:stable"
+      - uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: out/trivy.sarif
+          category: trivy-image
