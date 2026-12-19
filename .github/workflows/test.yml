@@ -1,0 +1,31 @@
+name: Test pull request
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build without weights
+        run: |
+          mkdir -p weights  # these tests never load the model, so skip the download
+          docker build -t kokoro-jetson:test .
+      - name: Check without a GPU
+        run: |
+          docker run --rm -v "$PWD/tests:/app/tests:ro" -w /app kokoro-jetson:test /venv/bin/python tests/ahead.py
+          docker run --rm -v "$PWD/tests:/app/tests:ro" -w /app kokoro-jetson:test /venv/bin/python tests/chunks.py
+          docker run --rm kokoro-jetson:test /venv/bin/python -c "import ctypes; ctypes.CDLL('/app/build/libkokoro.so')"
+      - name: Check that the pinned packages fit together
+        run: |
+          # requirements.txt is installed with --no-deps, so pip doesn't check this during the build
+          docker build --target deps -t kokoro-jetson:deps .
+          docker run --rm kokoro-jetson:deps sh -c '/venv/bin/python -m ensurepip >/dev/null && /venv/bin/python -m pip check'
