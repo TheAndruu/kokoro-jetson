@@ -11,7 +11,8 @@ COPY requirements.txt /
 RUN python3 -m venv /venv && /venv/bin/pip install --no-cache-dir --no-deps -r /requirements.txt && /venv/bin/pip uninstall -y pip && find /venv -name __pycache__ -prune -exec rm -rf {} +
 
 FROM ubuntu:24.04
-RUN apt-get update && apt-get install -y --no-install-recommends python3 libgomp1 && rm -rf /var/lib/apt/lists/* && useradd -r -u 10001 kokoro
+# The base image can lag behind Ubuntu's security updates, so install them here
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends python3 libgomp1 && rm -rf /var/lib/apt/lists/* && useradd -r -u 10001 kokoro
 COPY --from=deps /venv /venv
 COPY weights /app/weights
 COPY --from=engine /b/build/libkokoro.so /app/build/
